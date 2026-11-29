@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,7 +23,11 @@ import {
   isSecretPath,
   loadConfig,
   parseLLMResult,
+  readCaptureState,
   redactSecrets,
+  resolveLlmTimeoutMs,
+  resolveStopCooldownMs,
+  runBoundedSubprocess,
   runStandaloneCapture,
   saveConfig,
   similarBullets,
@@ -699,4 +703,167 @@ test("buildCapturePrompt switches between Discussion Mode and Code Mode, and run
     agentName: "claude-code",
   });
   assert.match(codePrompt, /Mode: Code & Implementation Mode/);
+});
+
+test("runBoundedSubprocess kills entire process group including grandchild on timeout and parent SIGTERM", async (t) => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-pgid-test-"));
+  const createdPids = [];
+  t.after(() => {
+    for (const pid of createdPids) {
+      try {
+        process.kill(pid, "SIGKILL");
+      } catch {}
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  // 1. Timeout at 150ms must kill both shell child and `sleep 60` grandchild
+  const pidFileTimeout = path.join(tmpDir, "timeout-grandchild.pid");
+  const res = await runBoundedSubprocess(
+    "sh",
+    ["-c", 'sleep 60 & echo $! > "$1"; wait', "_", pidFileTimeout],
+    { timeoutMs: 150, killGraceMs: 50 },
+  );
+  assert.equal(res.timedOut, true);
+  assert.equal(fs.existsSync(pidFileTimeout), true);
+  const grandchildTimeoutPid = Number(
+    fs.readFileSync(pidFileTimeout, "utf8").trim(),
+  );
+  assert.ok(Number.isInteger(grandchildTimeoutPid) && grandchildTimeoutPid > 0);
+  createdPids.push(grandchildTimeoutPid);
+
+  await new Promise((r) => setTimeout(r, 50));
+  assert.throws(() => process.kill(grandchildTimeoutPid, 0), { code: "ESRCH" });
+
+  // 2. Parent SIGTERM abort must kill child process group including grandchild before exit
+  const pidFileAbort = path.join(tmpDir, "abort-grandchild.pid");
+  const coreModuleUrl = new URL(
+    "../scripts/handoff-core.mjs",
+    import.meta.url,
+  ).href;
+  const childScript = `
+    import { runBoundedSubprocess } from ${JSON.stringify(coreModuleUrl)};
+    await runBoundedSubprocess("sh", ["-c", 'sleep 60 & echo $! > "$1"; wait', "_", ${JSON.stringify(pidFileAbort)}], { timeoutMs: 15000 });
+  `;
+  const parentProc = spawn(process.execPath, ["--input-type=module", "-e", childScript], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  createdPids.push(parentProc.pid);
+
+  const deadline = Date.now() + 5000;
+  while (Date.now() < deadline) {
+    if (fs.existsSync(pidFileAbort) && fs.readFileSync(pidFileAbort, "utf8").trim()) {
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  const grandchildAbortPid = Number(fs.readFileSync(pidFileAbort, "utf8").trim());
+  assert.ok(Number.isInteger(grandchildAbortPid) && grandchildAbortPid > 0);
+  createdPids.push(grandchildAbortPid);
+  assert.doesNotThrow(() => process.kill(grandchildAbortPid, 0));
+
+  parentProc.kill("SIGTERM");
+  await new Promise((resolve) => parentProc.once("close", resolve));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.throws(() => process.kill(grandchildAbortPid, 0), { code: "ESRCH" });
+});
+
+test("resolveLlmTimeoutMs defaults to 20000ms and runStandaloneCapture tracks cooldown and transcript hash", async (t) => {
+  const prevTimeout = process.env.HANDOFF_LLM_TIMEOUT_MS;
+  const prevCooldown = process.env.HANDOFF_STOP_COOLDOWN_MS;
+  delete process.env.HANDOFF_LLM_TIMEOUT_MS;
+  delete process.env.HANDOFF_STOP_COOLDOWN_MS;
+
+  assert.equal(resolveLlmTimeoutMs(), 20000);
+  assert.equal(resolveStopCooldownMs(), 120000);
+
+  process.env.HANDOFF_LLM_TIMEOUT_MS = "12345";
+  process.env.HANDOFF_STOP_COOLDOWN_MS = "45000";
+  assert.equal(resolveLlmTimeoutMs(), 12345);
+  assert.equal(resolveStopCooldownMs(), 45000);
+
+  t.after(() => {
+    if (prevTimeout === undefined) delete process.env.HANDOFF_LLM_TIMEOUT_MS;
+    else process.env.HANDOFF_LLM_TIMEOUT_MS = prevTimeout;
+    if (prevCooldown === undefined) delete process.env.HANDOFF_STOP_COOLDOWN_MS;
+    else process.env.HANDOFF_STOP_COOLDOWN_MS = prevCooldown;
+  });
+
+  const repoDir = createTempGitRepo("handoff-dedup-");
+  const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-dedup-cfg-"));
+  const prevCfg = process.env.HANDOFF_CONFIG_PATH;
+  process.env.HANDOFF_CONFIG_PATH = path.join(cfgDir, "config.json");
+  t.after(() => {
+    if (prevCfg === undefined) delete process.env.HANDOFF_CONFIG_PATH;
+    else process.env.HANDOFF_CONFIG_PATH = prevCfg;
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+  });
+
+  let calls = 0;
+  const fakeLlm = async () => {
+    calls++;
+    return {
+      current_status: { done: [`Run #${calls}`], in_progress: [], next: "Next step" },
+      new_decisions: [],
+      new_gotchas: [],
+      open_questions: [],
+    };
+  };
+
+  const first = await runStandaloneCapture({
+    cwd: repoDir,
+    trigger: "auto",
+    agentName: "gemini-cli",
+    transcriptText: "[user]: first prompt",
+    llmRunner: fakeLlm,
+    skipIfUnchanged: true,
+    dedupeTranscript: true,
+    cooldownMs: 120000,
+  });
+  assert.equal(first.skipped, false);
+  assert.equal(calls, 1);
+
+  const state = readCaptureState(repoDir);
+  assert.ok(state.lastTranscriptHash);
+  assert.ok(state.lastCapturedAt);
+
+  const second = await runStandaloneCapture({
+    cwd: repoDir,
+    trigger: "auto",
+    agentName: "gemini-cli",
+    transcriptText: "[user]: second prompt",
+    llmRunner: fakeLlm,
+    skipIfUnchanged: true,
+    dedupeTranscript: true,
+    cooldownMs: 120000,
+  });
+  assert.equal(second.skipped, true);
+  assert.equal(calls, 1);
+
+  const third = await runStandaloneCapture({
+    cwd: repoDir,
+    trigger: "auto",
+    agentName: "gemini-cli",
+    transcriptText: "[user]: first prompt",
+    llmRunner: fakeLlm,
+    skipIfUnchanged: true,
+    dedupeTranscript: true,
+    cooldownMs: 0,
+  });
+  assert.equal(third.skipped, true);
+  assert.equal(calls, 1);
+
+  const fourth = await runStandaloneCapture({
+    cwd: repoDir,
+    trigger: "auto",
+    agentName: "gemini-cli",
+    transcriptText: "[user]: brand new prompt",
+    llmRunner: fakeLlm,
+    skipIfUnchanged: true,
+    dedupeTranscript: true,
+    cooldownMs: 0,
+  });
+  assert.equal(fourth.skipped, false);
+  assert.equal(calls, 2);
 });

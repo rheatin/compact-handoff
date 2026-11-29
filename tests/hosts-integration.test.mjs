@@ -1533,3 +1533,99 @@ test("install.mjs wires omp, copilot, and antigravity idempotently and uninstall
   );
   assert.deepEqual(hooksAfter, { customHook: { enabled: true } });
 });
+
+test("gemini stop hook deduplicates repeated turns via cooldown and lastTranscriptHash", (t) => {
+  const repoDir = createTempGitRepo("handoff-stop-dedup-");
+  const cfgDir = fs.mkdtempSync(path.join(os.tmpdir(), "handoff-stop-dedup-cfg-"));
+  t.after(() => {
+    fs.rmSync(repoDir, { recursive: true, force: true });
+    fs.rmSync(cfgDir, { recursive: true, force: true });
+  });
+
+  const cfgThreshold = writeTempConfig(cfgDir, {
+    trigger: { mode: "tokens", percentage: 50, tokens: 100 },
+    captureOnSessionEnd: false,
+  });
+  const countFile = path.join(cfgDir, "llm-calls.txt");
+  const fakeCmd = `node -e 'const fs=require("fs");fs.appendFileSync(${JSON.stringify(countFile)},"1\\n");console.log(JSON.stringify({current_status:{done:["Captured turn"],in_progress:[],next:"Continue"},new_decisions:[],new_gotchas:[],open_questions:[]}))'`;
+
+  const transcriptPath = path.join(cfgDir, "gemini-stop.jsonl");
+  fs.writeFileSync(
+    transcriptPath,
+    JSON.stringify({
+      role: "user",
+      content: "Turn 1 context exceeding threshold. " + "details ".repeat(60),
+    }) + "\n",
+    "utf8",
+  );
+
+  const res1 = runHookCli(
+    ["gemini", "stop"],
+    { conversationId: "gemini-dedup-1", workspacePaths: [repoDir], transcriptPath },
+    {
+      env: {
+        HANDOFF_CONFIG_PATH: cfgThreshold,
+        HANDOFF_DISABLE_EXTERNAL_LLM: "0",
+        HANDOFF_LLM_CMD: fakeCmd,
+      },
+    },
+  );
+  assert.deepEqual(res1.json, { continue: true, suppressOutput: true });
+  assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 1);
+
+  fs.appendFileSync(
+    transcriptPath,
+    JSON.stringify({ role: "assistant", content: "Turn 2 reply." }) + "\n",
+    "utf8",
+  );
+  const res2 = runHookCli(
+    ["gemini", "stop"],
+    { conversationId: "gemini-dedup-1", workspacePaths: [repoDir], transcriptPath },
+    {
+      env: {
+        HANDOFF_CONFIG_PATH: cfgThreshold,
+        HANDOFF_DISABLE_EXTERNAL_LLM: "0",
+        HANDOFF_LLM_CMD: fakeCmd,
+      },
+    },
+  );
+  assert.deepEqual(res2.json, { continue: true, suppressOutput: true });
+  assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 1);
+
+  const transcriptStatic = path.join(cfgDir, "gemini-static.jsonl");
+  fs.writeFileSync(
+    transcriptStatic,
+    JSON.stringify({
+      role: "user",
+      content: "Static transcript content. " + "details ".repeat(60),
+    }) + "\n",
+    "utf8",
+  );
+  runHookCli(
+    ["gemini", "stop"],
+    { conversationId: "gemini-dedup-2", workspacePaths: [repoDir], transcriptPath: transcriptStatic },
+    {
+      env: {
+        HANDOFF_CONFIG_PATH: cfgThreshold,
+        HANDOFF_DISABLE_EXTERNAL_LLM: "0",
+        HANDOFF_LLM_CMD: fakeCmd,
+        HANDOFF_STOP_COOLDOWN_MS: "0",
+      },
+    },
+  );
+  assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 2);
+
+  runHookCli(
+    ["gemini", "stop"],
+    { conversationId: "gemini-dedup-2", workspacePaths: [repoDir], transcriptPath: transcriptStatic },
+    {
+      env: {
+        HANDOFF_CONFIG_PATH: cfgThreshold,
+        HANDOFF_DISABLE_EXTERNAL_LLM: "0",
+        HANDOFF_LLM_CMD: fakeCmd,
+        HANDOFF_STOP_COOLDOWN_MS: "0",
+      },
+    },
+  );
+  assert.equal(fs.readFileSync(countFile, "utf8").trim().split("\n").length, 2);
+});
