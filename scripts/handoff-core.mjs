@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -25,6 +25,8 @@ export const DIFF_BUDGET_BYTES = 45 * 1024; // 45 KB fair-share diff budget
 export const COMBINED_EVIDENCE_BUDGET_BYTES = 57 * 1024; // 45 KB diff + 12 KB baseline
 export const TRANSCRIPT_MIN_BUDGET_BYTES = 12 * 1024; // 12 KB floor when diff is full
 export const TRANSCRIPT_MAX_BUDGET_BYTES = 48 * 1024; // 48 KB max when diff is empty/minimal
+export const DEFAULT_LLM_TIMEOUT_MS = 20000;
+export const DEFAULT_STOP_COOLDOWN_MS = 120000;
 const UNTRACKED_FILE_MAX_BYTES = 16 * 1024;
 const TRANSCRIPT_MAX_BYTES = TRANSCRIPT_MAX_BUDGET_BYTES;
 
@@ -2805,7 +2807,243 @@ function findExecutable(name) {
   return null;
 }
 
-function defaultExternalLLMRunner(prompt, { cwd, config }) {
+const ACTIVE_CHILD_GROUPS = new Set();
+const CLEANUP_SIGNALS = ["SIGTERM", "SIGINT", "SIGHUP"];
+const activeSignalHandlers = new Map();
+let exitHandlerRegistered = false;
+
+export function resolveLlmTimeoutMs() {
+  const raw = Number(process.env.HANDOFF_LLM_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw > 0) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_LLM_TIMEOUT_MS;
+}
+
+export function resolveStopCooldownMs() {
+  const raw = Number(process.env.HANDOFF_STOP_COOLDOWN_MS);
+  if (Number.isFinite(raw) && raw >= 0) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_STOP_COOLDOWN_MS;
+}
+
+export function hashTranscriptText(text) {
+  const trimmed = typeof text === "string" ? text.trim() : "";
+  if (!trimmed) return null;
+  return crypto.createHash("sha256").update(trimmed).digest("hex");
+}
+
+function killProcessTree(
+  pid,
+  signal = "SIGKILL",
+  detached = process.platform !== "win32",
+) {
+  if (!pid || pid <= 0) return;
+  if (detached && process.platform !== "win32") {
+    try {
+      process.kill(-pid, signal);
+      return;
+    } catch (err) {
+      if (err?.code === "ESRCH") return;
+    }
+  }
+  try {
+    process.kill(pid, signal);
+  } catch {
+    // Process already exited
+  }
+}
+
+function cleanupActiveChildGroups() {
+  for (const entry of ACTIVE_CHILD_GROUPS) {
+    killProcessTree(entry.pid, "SIGKILL", entry.detached);
+  }
+  ACTIVE_CHILD_GROUPS.clear();
+}
+
+function detachSignalHandlersIfIdle() {
+  if (ACTIVE_CHILD_GROUPS.size > 0) return;
+  for (const [sig, handler] of activeSignalHandlers.entries()) {
+    process.off(sig, handler);
+  }
+  activeSignalHandlers.clear();
+}
+
+function registerChildGroup(entry) {
+  ACTIVE_CHILD_GROUPS.add(entry);
+  if (!exitHandlerRegistered) {
+    exitHandlerRegistered = true;
+    process.on("exit", cleanupActiveChildGroups);
+  }
+  if (activeSignalHandlers.size === 0) {
+    for (const sig of CLEANUP_SIGNALS) {
+      const handler = () => {
+        cleanupActiveChildGroups();
+        detachSignalHandlersIfIdle();
+        if (process.listenerCount(sig) === 0) {
+          try {
+            process.kill(process.pid, sig);
+          } catch {
+            process.exit(1);
+          }
+        }
+      };
+      activeSignalHandlers.set(sig, handler);
+      process.on(sig, handler);
+    }
+  }
+}
+
+function unregisterChildGroup(entry) {
+  ACTIVE_CHILD_GROUPS.delete(entry);
+  detachSignalHandlersIfIdle();
+}
+
+export function runBoundedSubprocess(cmd, args = [], options = {}) {
+  const {
+    cwd = process.cwd(),
+    env = process.env,
+    input = undefined,
+    shell = false,
+    timeoutMs = resolveLlmTimeoutMs(),
+    killGraceMs = 500,
+    maxBuffer = 4 * 1024 * 1024,
+  } = options;
+
+  const detached = process.platform !== "win32";
+  const hasInput = input !== undefined && input !== null;
+
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(cmd, args, {
+        cwd,
+        env,
+        shell,
+        detached,
+        stdio: [hasInput ? "pipe" : "ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      resolve({
+        status: null,
+        signal: null,
+        stdout: "",
+        stderr: "",
+        timedOut: false,
+        error,
+      });
+      return;
+    }
+
+    const entry =
+      typeof child.pid === "number" && child.pid > 0
+        ? { pid: child.pid, detached }
+        : null;
+    if (entry) {
+      registerChildGroup(entry);
+    }
+
+    const stdoutChunks = [];
+    const stderrChunks = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let timedOut = false;
+    let bufferExceeded = false;
+    let settled = false;
+    let timeoutTimer = null;
+    let killTimer = null;
+    let forceResolveTimer = null;
+
+    const finish = ({ status = null, signal = null, error = null }) => {
+      if (settled) return;
+      settled = true;
+      if (timeoutTimer) clearTimeout(timeoutTimer);
+      if (killTimer) clearTimeout(killTimer);
+      if (forceResolveTimer) clearTimeout(forceResolveTimer);
+      if (entry) {
+        if (timedOut || bufferExceeded || signal) {
+          killProcessTree(entry.pid, "SIGKILL", detached);
+        }
+        unregisterChildGroup(entry);
+      }
+      resolve({
+        status,
+        signal,
+        stdout: Buffer.concat(stdoutChunks).toString("utf8"),
+        stderr: Buffer.concat(stderrChunks).toString("utf8"),
+        timedOut,
+        error,
+      });
+    };
+
+    const escalateKill = () => {
+      if (!entry) return;
+      killProcessTree(entry.pid, "SIGTERM", detached);
+      killTimer = setTimeout(() => {
+        killProcessTree(entry.pid, "SIGKILL", detached);
+        forceResolveTimer = setTimeout(() => {
+          finish({
+            status: null,
+            signal: "SIGKILL",
+            error: bufferExceeded ? new Error("maxBuffer exceeded") : null,
+          });
+        }, 150);
+        forceResolveTimer.unref?.();
+      }, Math.max(0, killGraceMs));
+      killTimer.unref?.();
+    };
+
+    if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+      timeoutTimer = setTimeout(() => {
+        timedOut = true;
+        escalateKill();
+      }, timeoutMs);
+      timeoutTimer.unref?.();
+    }
+
+    child.stdout?.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stdoutBytes + buf.length > maxBuffer) {
+        bufferExceeded = true;
+        escalateKill();
+        return;
+      }
+      stdoutBytes += buf.length;
+      stdoutChunks.push(buf);
+    });
+
+    child.stderr?.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (stderrBytes + buf.length > maxBuffer) {
+        bufferExceeded = true;
+        escalateKill();
+        return;
+      }
+      stderrBytes += buf.length;
+      stderrChunks.push(buf);
+    });
+
+    child.on("error", (error) => {
+      finish({ status: null, signal: null, error });
+    });
+
+    child.on("close", (code, signal) => {
+      finish({
+        status: code,
+        signal,
+        error: bufferExceeded ? new Error("maxBuffer exceeded") : null,
+      });
+    });
+
+    if (hasInput && child.stdin) {
+      child.stdin.on("error", () => {});
+      child.stdin.end(String(input));
+    }
+  });
+}
+
+async function defaultExternalLLMRunner(prompt, { cwd, config }) {
   if (process.env.HANDOFF_DISABLE_EXTERNAL_LLM === "1") {
     return null;
   }
@@ -2814,77 +3052,81 @@ function defaultExternalLLMRunner(prompt, { cwd, config }) {
     ...process.env,
     HANDOFF_CAPTURE_ACTIVE: "1",
   };
+  const totalBudgetMs = resolveLlmTimeoutMs();
+  const deadline = Date.now() + totalBudgetMs;
+  const remainingMs = () => Math.max(0, deadline - Date.now());
 
   // 1. Explicit user command override via HANDOFF_LLM_CMD
   if (process.env.HANDOFF_LLM_CMD) {
-    const res = spawnSync(process.env.HANDOFF_LLM_CMD, {
+    const res = await runBoundedSubprocess(process.env.HANDOFF_LLM_CMD, [], {
       cwd,
       input: prompt,
       shell: true,
-      encoding: "utf8",
       env: childEnv,
-      timeout: 45000,
-      maxBuffer: 4 * 1024 * 1024,
+      timeoutMs: remainingMs(),
     });
     if (res.status === 0 && res.stdout?.trim()) {
       return res.stdout;
+    }
+    if (res.timedOut || remainingMs() < 1500) {
+      return null;
     }
   }
 
   const modelArgs =
     config?.model && config.model !== "current" ? ["--model", config.model] : [];
 
-  // 2. opencode non-interactive fallback
-  const opencodeBin = findExecutable("opencode");
-  if (opencodeBin) {
-    const res = spawnSync(
-      opencodeBin,
-      ["run", ...modelArgs, prompt],
+  // 2. pi non-interactive ephemeral mode without tools (lightweight, zero-MCP)
+  const piBin = findExecutable("pi");
+  if (piBin) {
+    const res = await runBoundedSubprocess(
+      piBin,
+      ["-p", "--no-session", "--no-tools", ...modelArgs, prompt],
       {
         cwd,
-        encoding: "utf8",
         env: childEnv,
-        timeout: 45000,
-        maxBuffer: 4 * 1024 * 1024,
+        timeoutMs: remainingMs(),
       },
     );
     if (res.status === 0 && res.stdout?.trim()) {
       return res.stdout;
     }
+    if (res.timedOut || remainingMs() < 1500) {
+      return null;
+    }
   }
 
-  // 3. pi non-interactive ephemeral mode without tools
-  const piBin = findExecutable("pi");
-  if (piBin) {
-    const res = spawnSync(
-      piBin,
-      ["-p", "--no-session", "--no-tools", ...modelArgs, prompt],
+  // 3. opencode non-interactive fallback
+  const opencodeBin = findExecutable("opencode");
+  if (opencodeBin) {
+    const res = await runBoundedSubprocess(
+      opencodeBin,
+      ["run", ...modelArgs, prompt],
       {
         cwd,
-        encoding: "utf8",
         env: childEnv,
-        timeout: 45000,
-        maxBuffer: 4 * 1024 * 1024,
+        timeoutMs: remainingMs(),
       },
     );
     if (res.status === 0 && res.stdout?.trim()) {
       return res.stdout;
+    }
+    if (res.timedOut || remainingMs() < 1500) {
+      return null;
     }
   }
 
   // 4. claude non-interactive print mode fallback
   const claudeBin = findExecutable("claude");
   if (claudeBin) {
-    const res = spawnSync(
+    const res = await runBoundedSubprocess(
       claudeBin,
       ["-p", "--output-format", "text", ...modelArgs],
       {
         cwd,
         input: prompt,
-        encoding: "utf8",
         env: childEnv,
-        timeout: 45000,
-        maxBuffer: 4 * 1024 * 1024,
+        timeoutMs: remainingMs(),
       },
     );
     if (res.status === 0 && res.stdout?.trim()) {
@@ -2927,6 +3169,8 @@ export async function runStandaloneCapture({
   transcriptEntries = null,
   llmRunner = undefined,
   skipIfUnchanged = false,
+  dedupeTranscript = false,
+  cooldownMs = 0,
   config: configOverride = null,
 } = {}) {
   const targetDir = path.resolve(cwd);
@@ -2935,6 +3179,27 @@ export async function runStandaloneCapture({
   const statePath = resolveStateFilePath(targetDir);
   const prevState = readCaptureState(targetDir);
   const currentSignal = computeGitSignal(targetDir);
+
+  const lastCaptureIso =
+    prevState?.lastCapturedAt || prevState?.lastCaptureAt || null;
+  const lastCaptureMs = lastCaptureIso ? Date.parse(lastCaptureIso) : NaN;
+  const withinCooldown =
+    cooldownMs > 0 &&
+    trigger === "auto" &&
+    prevState?.lastTrigger === "auto" &&
+    Number.isFinite(lastCaptureMs) &&
+    Date.now() - lastCaptureMs < cooldownMs;
+
+  if (withinCooldown) {
+    return {
+      skipped: true,
+      handoffPath,
+      statePath,
+      signal: currentSignal,
+      head: prevState?.lastHead || null,
+      usedFallback: false,
+    };
+  }
 
   const hasRawTranscript =
     (typeof transcriptText === "string" && Boolean(transcriptText.trim())) ||
@@ -2966,12 +3231,20 @@ export async function runStandaloneCapture({
   const effectiveTranscriptText =
     distilledFromEntries ||
     (typeof transcriptText === "string" ? transcriptText : "");
+  const transcriptHash = hashTranscriptText(effectiveTranscriptText);
+
+  const sameTranscript =
+    dedupeTranscript &&
+    trigger === "auto" &&
+    Boolean(transcriptHash) &&
+    prevState?.lastTranscriptHash === transcriptHash;
 
   if (
-    skipIfUnchanged &&
-    currentSignal &&
-    prevState?.lastSignal === currentSignal &&
-    !effectiveTranscriptText.trim()
+    sameTranscript ||
+    (skipIfUnchanged &&
+      currentSignal &&
+      prevState?.lastSignal === currentSignal &&
+      !effectiveTranscriptText.trim())
   ) {
     return {
       skipped: true,
@@ -3005,7 +3278,10 @@ export async function runStandaloneCapture({
     }
   } else if (llmRunner !== false) {
     try {
-      const raw = defaultExternalLLMRunner(prompt, { cwd: targetDir, config });
+      const raw = await defaultExternalLLMRunner(prompt, {
+        cwd: targetDir,
+        config,
+      });
       if (raw) {
         parsedResult = parseLLMResult(raw);
       } else {
@@ -3047,6 +3323,7 @@ export async function runStandaloneCapture({
     lastSignal: nextSignal,
     lastAgent: agentName,
     lastTrigger: trigger,
+    lastTranscriptHash: transcriptHash,
     usedFallback,
   };
   atomicWriteFileSync(statePath, `${JSON.stringify(nextState, null, 2)}\n`);

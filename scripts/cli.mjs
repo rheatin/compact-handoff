@@ -12,6 +12,7 @@ import {
   readCaptureState,
   resolveGitInfo,
   resolveStateFilePath,
+  resolveStopCooldownMs,
   runStandaloneCapture,
   saveConfig,
 } from "./handoff-core.mjs";
@@ -559,21 +560,6 @@ const HOOK_AGENT_NAMES = {
   antigravity: "antigravity",
 };
 
-// Antigravity fires PreInvocation before every model call and Copilot can fire
-// preCompact repeatedly. Keep threshold-driven captures from rewriting the same
-// HANDOFF.md on every hook tick.
-const THRESHOLD_CAPTURE_COOLDOWN_MS = 120_000;
-
-function recentThresholdCapture(cwd) {
-  const state = readCaptureState(cwd);
-  if (!state?.lastCapturedAt) return false;
-  const capturedAt = Date.parse(state.lastCapturedAt);
-  return (
-    Number.isFinite(capturedAt) &&
-    Date.now() - capturedAt < THRESHOLD_CAPTURE_COOLDOWN_MS
-  );
-}
-
 function formatSessionStartOutput(host, context) {
   if (!context) return {};
   if (host === "copilot") {
@@ -675,12 +661,15 @@ async function handleHook(hostRaw, eventRaw) {
         config,
       );
 
-      if (thresholdMet && !recentThresholdCapture(cwd)) {
+      if (thresholdMet) {
         await runStandaloneCapture({
           cwd,
           trigger: "auto",
           agentName,
           transcriptText,
+          skipIfUnchanged: true,
+          dedupeTranscript: true,
+          cooldownMs: resolveStopCooldownMs(),
           config,
         });
       }
@@ -713,16 +702,16 @@ async function handleHook(hostRaw, eventRaw) {
           process.exit(0);
         }
 
-        if (!thresholdMet || !recentThresholdCapture(cwd)) {
-          await runStandaloneCapture({
-            cwd,
-            trigger: thresholdMet ? "auto" : "session-end",
-            agentName,
-            transcriptText,
-            skipIfUnchanged: !thresholdMet,
-            config,
-          });
-        }
+        await runStandaloneCapture({
+          cwd,
+          trigger: thresholdMet ? "auto" : "session-end",
+          agentName,
+          transcriptText,
+          skipIfUnchanged: true,
+          dedupeTranscript: thresholdMet,
+          cooldownMs: thresholdMet ? resolveStopCooldownMs() : 0,
+          config,
+        });
         process.stdout.write(
           `${JSON.stringify(
             host === "gemini"
